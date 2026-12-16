@@ -1,0 +1,402 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Buat file aplikasi
+        run: |
+          mkdir -p "app"
+          cat > app/build.gradle <<'EOF'
+          plugins { id "com.android.application" version "8.5.2" }
+          android {
+              namespace "com.fernando.musik"
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.fernando.musik"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode((System.getenv("GITHUB_RUN_NUMBER") ?: "1") as int)
+                  versionName "1.0"
+              }
+              signingConfigs {
+                  tetap {
+                      storeFile file("kunci.p12")
+                      storeType "pkcs12"
+                      storePassword "musik123"
+                      keyAlias "musik"
+                      keyPassword "musik123"
+                  }
+              }
+              buildTypes { debug { signingConfig signingConfigs.tetap } }
+          }
+          EOF
+          mkdir -p "app/src/main"
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
+              <uses-permission android:name="android.permission.READ_MEDIA_AUDIO"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+              <application android:label="Musik" android:icon="@drawable/ikon" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".MusicService" android:exported="false" android:foregroundServiceType="mediaPlayback"/>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p "app/src/main/java/com/fernando/musik"
+          cat > app/src/main/java/com/fernando/musik/MainActivity.java <<'EOF'
+          package com.fernando.musik;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.ComponentName;
+          import android.content.Intent;
+          import android.content.ServiceConnection;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.graphics.Color;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.provider.MediaStore;
+          import android.text.Editable;
+          import android.text.TextUtils;
+          import android.text.TextWatcher;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.ArrayAdapter;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.ImageView;
+          import android.widget.LinearLayout;
+          import android.widget.ListView;
+          import android.widget.ScrollView;
+          import android.widget.SeekBar;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import org.json.JSONArray;
+          import org.json.JSONException;
+          import org.json.JSONObject;
+          import java.util.ArrayList;
+          import java.util.Iterator;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.function.IntConsumer;
+
+          public class MainActivity extends Activity {
+              private static final int ACCENT = 0xFF7C4DFF;
+              private final List<Song> all = new ArrayList<>();
+              private final List<Song> shown = new ArrayList<>();
+              private final List<String> rows = new ArrayList<>();
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private MusicService service;
+              private SharedPreferences prefs;
+              private ArrayAdapter<String> adapter;
+              private int tab;               // 0 semua, 1 favorit, 2 playlist
+              private String openPlaylist;   // playlist yang sedang dibuka
+              private String query = "";
+              private boolean visualOn, seeking;
+
+              private TextView title, artist, timeNow, timeEnd;
+              private ImageView cover;
+              private SeekBar seekBar;
+              private VisualizerView visualizer;
+              private Button playButton, shuffleButton, repeatButton, favButton, speedButton, timerButton;
+              private final Button[] tabs = new Button[3];
+
+              private final ServiceConnection connection = new ServiceConnection() {
+                  @Override public void onServiceConnected(ComponentName n, IBinder b) {
+                      service = ((MusicService.LocalBinder) b).get();
+                      service.listener = MainActivity.this::refresh;
+                      refresh();
+                      startVisual();
+                  }
+                  @Override public void onServiceDisconnected(ComponentName n) { service = null; }
+              };
+
+              private final Runnable tick = new Runnable() {
+                  @Override public void run() {
+                      if (service != null && !seeking) {
+                          seekBar.setMax(service.duration());
+                          seekBar.setProgress(service.position());
+                          timeNow.setText(time(service.position()));
+                          timeEnd.setText(time(service.duration()));
+                      }
+                      handler.postDelayed(this, 500);
+                  }
+              };
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  prefs = getSharedPreferences("musik", MODE_PRIVATE);
+                  visualOn = prefs.getBoolean("visual", false);
+                  buildScreen();
+                  Intent i = new Intent(this, MusicService.class);
+                  startService(i);
+                  bindService(i, connection, BIND_AUTO_CREATE);
+                  askPermission();
+              }
+
+              private String audioPermission() {
+                  return Build.VERSION.SDK_INT >= 33 ? Manifest.permission.READ_MEDIA_AUDIO : Manifest.permission.READ_EXTERNAL_STORAGE;
+              }
+
+              private void askPermission() {
+                  if (checkSelfPermission(audioPermission()) == PackageManager.PERMISSION_GRANTED) loadSongs();
+                  else if (Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(new String[]{audioPermission(), Manifest.permission.POST_NOTIFICATIONS}, 1);
+                  else requestPermissions(new String[]{audioPermission()}, 1);
+              }
+
+              @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) {
+                  if (code == 1) {
+                      if (checkSelfPermission(audioPermission()) == PackageManager.PERMISSION_GRANTED) loadSongs();
+                      else toast("Izin akses musik diperlukan. Aktifkan di Pengaturan > Aplikasi > Musik.");
+                  } else if (code == 2) {
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startVisual();
+                      else setVisual(false);
+                  }
+              }
+
+              private void loadSongs() {
+                  all.clear();
+                  String[] cols = {MediaStore.Audio.Media._ID, MediaStore.Audio.Media.ALBUM_ID,
+                          MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.ARTIST};
+                  try (Cursor c = getContentResolver().query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cols,
+                          MediaStore.Audio.Media.IS_MUSIC + " != 0", null, MediaStore.Audio.Media.TITLE + " COLLATE NOCASE")) {
+                      while (c != null && c.moveToNext()) {
+                          String a = c.getString(3);
+                          if (a == null || a.equals("<unknown>")) a = "Artis tidak dikenal";
+                          all.add(new Song(c.getLong(0), c.getLong(1), String.valueOf(c.getString(2)), a));
+                      }
+                  }
+                  showList();
+                  if (all.isEmpty()) toast("Belum ada lagu di HP ini.");
+              }
+
+              // ---------- tampilan ----------
+
+              private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+              private LinearLayout row() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setGravity(Gravity.CENTER_VERTICAL);
+                  return l;
+              }
+
+              private TextView text(int size, int color) {
+                  TextView t = new TextView(this);
+                  t.setTextSize(size);
+                  t.setTextColor(color);
+                  t.setSingleLine(true);
+                  t.setEllipsize(TextUtils.TruncateAt.END);
+                  return t;
+              }
+
+              private Button button(LinearLayout parent, String label, View.OnClickListener click) {
+                  Button b = new Button(this, null, android.R.attr.borderlessButtonStyle);
+                  b.setText(label);
+                  b.setAllCaps(false);
+                  b.setTextColor(Color.WHITE);
+                  b.setMinWidth(0);
+                  b.setMinimumWidth(0);
+                  b.setPadding(0, 0, 0, 0);
+                  b.setOnClickListener(click);
+                  parent.addView(b, new LinearLayout.LayoutParams(0, dp(52), 1));
+                  return b;
+              }
+
+              private void buildScreen() {
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(0xFF101014);
+                  root.setFitsSystemWindows(true);
+                  root.setPadding(dp(8), 0, dp(8), 0);
+
+                  EditText search = new EditText(this);
+                  search.setHint("Cari lagu atau artis");
+                  search.setSingleLine(true);
+                  search.setTextColor(Color.WHITE);
+                  search.setHintTextColor(Color.GRAY);
+                  search.addTextChangedListener(new TextWatcher() {
+                      @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+                      @Override public void onTextChanged(CharSequence s, int a, int b, int c) {
+                          query = s.toString().toLowerCase(Locale.ROOT).trim();
+                          showList();
+                      }
+                      @Override public void afterTextChanged(Editable e) { }
+                  });
+                  root.addView(search);
+
+                  LinearLayout tabRow = row();
+                  String[] names = {"Semua", "Favorit", "Playlist"};
+                  for (int i = 0; i < 3; i++) {
+                      final int n = i;
+                      tabs[i] = button(tabRow, names[i], v -> { tab = n; openPlaylist = null; showList(); });
+                  }
+                  root.addView(tabRow);
+
+                  adapter = new ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, rows) {
+                      @Override public View getView(int pos, View v, ViewGroup parent) {
+                          TextView t = (TextView) super.getView(pos, v, parent);
+                          Song now = service == null ? null : service.queue.current();
+                          boolean active = pos < shown.size() && now != null && shown.get(pos).id == now.id;
+                          t.setTextColor(active ? ACCENT : Color.WHITE);
+                          return t;
+                      }
+                  };
+                  ListView list = new ListView(this);
+                  list.setAdapter(adapter);
+                  list.setOnItemClickListener((p, v, pos, id) -> {
+                      if (tab == 2 && openPlaylist == null) {
+                          openPlaylist = rows.get(pos);
+                          showList();
+                      } else if (service != null) {
+                          service.playList(new ArrayList<>(shown), pos);
+                      }
+                  });
+                  list.setOnItemLongClickListener((p, v, pos, id) -> {
+                      if (tab == 2 && openPlaylist == null) deletePlaylist(rows.get(pos));
+                      else songMenu(shown.get(pos));
+                      return true;
+                  });
+                  root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  LinearLayout now = row();
+                  cover = new ImageView(this);
+                  cover.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                  now.addView(cover, new LinearLayout.LayoutParams(dp(56), dp(56)));
+                  LinearLayout info = new LinearLayout(this);
+                  info.setOrientation(LinearLayout.VERTICAL);
+                  info.setPadding(dp(12), 0, 0, 0);
+                  title = text(17, Color.WHITE);
+                  title.setText("Pilih lagu");
+                  artist = text(13, Color.GRAY);
+                  info.addView(title);
+                  info.addView(artist);
+                  now.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+                  root.addView(now);
+
+                  visualizer = new VisualizerView(this);
+                  visualizer.setVisibility(View.GONE);
+                  root.addView(visualizer, new LinearLayout.LayoutParams(-1, dp(56)));
+
+                  LinearLayout seekRow = row();
+                  timeNow = text(12, Color.GRAY);
+                  timeEnd = text(12, Color.GRAY);
+                  seekBar = new SeekBar(this);
+                  seekBar.setOnSeekBarChangeListener(slider(v -> timeNow.setText(time(v)), () -> {
+                      seeking = false;
+                      if (service != null) service.seek(seekBar.getProgress());
+                  }));
+                  seekRow.addView(timeNow);
+                  seekRow.addView(seekBar, new LinearLayout.LayoutParams(0, dp(36), 1));
+                  seekRow.addView(timeEnd);
+                  root.addView(seekRow);
+
+                  LinearLayout controls = row();
+                  shuffleButton = button(controls, "Acak", v -> { if (service != null) service.toggleShuffle(); });
+                  button(controls, "⏮︎", v -> { if (service != null) service.previous(); }).setTextSize(26);
+                  playButton = button(controls, "▶︎", v -> { if (service != null) service.toggle(); });
+                  playButton.setTextSize(32);
+                  button(controls, "⏭︎", v -> { if (service != null) service.next(); }).setTextSize(26);
+                  repeatButton = button(controls, "Ulang", v -> { if (service != null) service.cycleRepeat(); });
+                  root.addView(controls);
+
+                  LinearLayout extras = row();
+                  favButton = button(extras, "♡", v -> {
+                      Song s = service == null ? null : service.queue.current();
+                      if (s != null) toggleFavorite(s);
+                  });
+                  favButton.setTextSize(22);
+                  button(extras, "EQ", v -> showEqualizer());
+                  timerButton = button(extras, "Timer", v -> showTimer());
+                  speedButton = button(extras, "1.0x", v -> showSpeed());
+                  button(extras, "Visual", v -> {
+                      setVisual(!visualOn);
+                      startVisual();
+                  });
+                  root.addView(extras);
+                  setContentView(root);
+                  showList();
+              }
+
+              private SeekBar.OnSeekBarChangeListener slider(IntConsumer change, Runnable done) {
+                  return new SeekBar.OnSeekBarChangeListener() {
+                      @Override public void onProgressChanged(SeekBar b, int value, boolean user) { if (user) change.accept(value); }
+                      @Override public void onStartTrackingTouch(SeekBar b) { if (b == seekBar) seeking = true; }
+                      @Override public void onStopTrackingTouch(SeekBar b) { done.run(); }
+                  };
+              }
+
+              private void showList() {
+                  shown.clear();
+                  rows.clear();
+                  for (int i = 0; i < 3; i++) if (tabs[i] != null) tabs[i].setTextColor(i == tab ? ACCENT : Color.WHITE);
+                  if (tab == 2 && openPlaylist == null) {
+                      Iterator<String> keys = playlists().keys();
+                      while (keys.hasNext()) rows.add(keys.next());
+                  } else {
+                      JSONArray ids = tab == 1 ? favorites() : tab == 2 ? playlists().optJSONArray(openPlaylist) : null;
+                      for (Song s : all) {
+                          if (tab != 0 && indexOf(ids, s.id) < 0) continue;
+                          if (!(s.title + " " + s.artist).toLowerCase(Locale.ROOT).contains(query)) continue;
+                          shown.add(s);
+                          rows.add(s.title + "\n" + s.artist);
+                      }
+                  }
+                  if (adapter != null) adapter.notifyDataSetChanged();
+              }
+
+              private void refresh() {
+                  if (service == null) return;
+                  Song s = service.queue.current();
+                  if (s != null) {
+                      title.setText(s.title);
+                      artist.setText(s.artist);
+                      if (service.art != null) cover.setImageBitmap(service.art);
+                      else cover.setImageResource(R.drawable.ikon);
+                      favButton.setText(indexOf(favorites(), s.id) >= 0 ? "♥" : "♡");
+                  }
+                  playButton.setText(service.isPlaying() ? "⏸︎" : "▶︎");
+                  shuffleButton.setTextColor(service.queue.isShuffle() ? ACCENT : Color.WHITE);
+                  int r = service.queue.repeat;
+                  repeatButton.setText(r == PlayQueue.ONE ? "Ulang 1" : "Ulang");
+                  repeatButton.setTextColor(r == PlayQueue.OFF ? Color.WHITE : ACCENT);
+                  speedButton.setText(service.speed + "x");
+                  timerButton.setTextColor(service.sleepAt > System.currentTimeMillis() ? ACCENT : Color.WHITE);
+                  adapter.notifyDataSetChanged();
+              }
+
+              // ---------- favorit & playlist ----------
+
+              private JSONArray favorites() {
+     

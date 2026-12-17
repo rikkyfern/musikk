@@ -399,4 +399,743 @@ jobs:
               // ---------- favorit & playlist ----------
 
               private JSONArray favorites() {
-     
+                  try { return new JSONArray(prefs.getString("favorites", "[]")); }
+                  catch (JSONException e) { return new JSONArray(); }
+              }
+
+              private JSONObject playlists() {
+                  try { return new JSONObject(prefs.getString("playlists", "{}")); }
+                  catch (JSONException e) { return new JSONObject(); }
+              }
+
+              private static int indexOf(JSONArray a, long id) {
+                  if (a != null) for (int i = 0; i < a.length(); i++) if (a.optLong(i) == id) return i;
+                  return -1;
+              }
+
+              private void toggleFavorite(Song s) {
+                  JSONArray f = favorites();
+                  int i = indexOf(f, s.id);
+                  if (i >= 0) f.remove(i); else f.put(s.id);
+                  prefs.edit().putString("favorites", f.toString()).apply();
+                  showList();
+                  refresh();
+              }
+
+              private void addToPlaylist(String name, Song s) {
+                  JSONObject p = playlists();
+                  JSONArray a = p.optJSONArray(name);
+                  if (a == null) a = new JSONArray();
+                  if (indexOf(a, s.id) < 0) a.put(s.id);
+                  try { p.put(name, a); } catch (JSONException e) { return; }
+                  prefs.edit().putString("playlists", p.toString()).apply();
+                  toast("Ditambahkan ke " + name);
+                  showList();
+              }
+
+              private void songMenu(Song s) {
+                  List<String> items = new ArrayList<>();
+                  items.add(indexOf(favorites(), s.id) >= 0 ? "Hapus dari favorit" : "Tambah ke favorit");
+                  items.add("Buat playlist baru");
+                  Iterator<String> keys = playlists().keys();
+                  while (keys.hasNext()) items.add("Tambah ke: " + keys.next());
+                  if (openPlaylist != null) items.add("Hapus dari playlist ini");
+                  new AlertDialog.Builder(this).setTitle(s.title).setItems(items.toArray(new String[0]), (d, w) -> {
+                      String item = items.get(w);
+                      if (w == 0) toggleFavorite(s);
+                      else if (w == 1) newPlaylist(s);
+                      else if (item.startsWith("Tambah ke: ")) addToPlaylist(item.substring(11), s);
+                      else {
+                          JSONObject p = playlists();
+                          JSONArray a = p.optJSONArray(openPlaylist);
+                          int i = indexOf(a, s.id);
+                          if (i >= 0) a.remove(i);
+                          prefs.edit().putString("playlists", p.toString()).apply();
+                          showList();
+                      }
+                  }).show();
+              }
+
+              private void newPlaylist(Song s) {
+                  EditText input = new EditText(this);
+                  input.setHint("Nama playlist");
+                  input.setSingleLine(true);
+                  new AlertDialog.Builder(this).setTitle("Playlist baru").setView(input)
+                          .setPositiveButton("Simpan", (d, w) -> {
+                              String name = input.getText().toString().trim();
+                              if (!name.isEmpty()) addToPlaylist(name, s);
+                          })
+                          .setNegativeButton("Batal", null).show();
+              }
+
+              private void deletePlaylist(String name) {
+                  new AlertDialog.Builder(this).setMessage("Hapus playlist " + name + "?")
+                          .setPositiveButton("Hapus", (d, w) -> {
+                              JSONObject p = playlists();
+                              p.remove(name);
+                              prefs.edit().putString("playlists", p.toString()).apply();
+                              showList();
+                          })
+                          .setNegativeButton("Batal", null).show();
+              }
+
+              // ---------- equalizer, timer, kecepatan, visual ----------
+
+              private void addSlider(LinearLayout box, String label, int max, int value, IntConsumer change) {
+                  TextView t = new TextView(this);
+                  t.setText(label);
+                  box.addView(t);
+                  SeekBar b = new SeekBar(this);
+                  b.setMax(max);
+                  b.setProgress(value);
+                  b.setOnSeekBarChangeListener(slider(change, () -> { }));
+                  box.addView(b, new LinearLayout.LayoutParams(-1, dp(40)));
+              }
+
+              private void showEqualizer() {
+                  if (service == null) return;
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(dp(20), dp(8), dp(20), dp(8));
+                  if (service.equalizer != null) {
+                      short[] range = service.equalizer.getBandLevelRange();
+                      for (short i = 0; i < service.equalizer.getNumberOfBands(); i++) {
+                          final short band = i;
+                          int hz = service.equalizer.getCenterFreq(band) / 1000;
+                          String label = hz >= 1000 ? (hz / 1000f) + " kHz" : hz + " Hz";
+                          addSlider(box, label, range[1] - range[0], service.equalizer.getBandLevel(band) - range[0], v -> {
+                              short level = (short) (v + range[0]);
+                              service.equalizer.setBandLevel(band, level);
+                              prefs.edit().putInt("eq" + band, level).apply();
+                          });
+                      }
+                  }
+                  if (service.bass != null)
+                      addSlider(box, "Bass boost", 1000, service.bass.getRoundedStrength(), v -> {
+                          service.bass.setStrength((short) v);
+                          prefs.edit().putInt("bass", v).apply();
+                      });
+                  if (service.virtualizer != null)
+                      addSlider(box, "Efek surround", 1000, service.virtualizer.getRoundedStrength(), v -> {
+                          service.virtualizer.setStrength((short) v);
+                          prefs.edit().putInt("virt", v).apply();
+                      });
+                  if (box.getChildCount() == 0) {
+                      toast("HP ini tidak mendukung equalizer.");
+                      return;
+                  }
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(box);
+                  new AlertDialog.Builder(this).setTitle("Equalizer").setView(scroll).setPositiveButton("Tutup", null).show();
+              }
+
+              private void showTimer() {
+                  if (service == null) return;
+                  int[] minutes = {0, 15, 30, 45, 60, 90};
+                  String[] labels = {"Mati", "15 menit", "30 menit", "45 menit", "60 menit", "90 menit"};
+                  new AlertDialog.Builder(this).setTitle("Timer tidur").setItems(labels, (d, w) -> {
+                      if (service == null) return;
+                      service.setSleep(minutes[w]);
+                      toast(w == 0 ? "Timer dimatikan" : "Musik berhenti dalam " + labels[w]);
+                      refresh();
+                  }).show();
+              }
+
+              private void showSpeed() {
+                  if (service == null) return;
+                  float[] speeds = {0.75f, 1f, 1.25f, 1.5f, 2f};
+                  String[] labels = {"0.75x", "Normal", "1.25x", "1.5x", "2x"};
+                  new AlertDialog.Builder(this).setTitle("Kecepatan").setItems(labels, (d, w) -> {
+                      if (service != null) service.setSpeed(speeds[w]);
+                  }).show();
+              }
+
+              private void setVisual(boolean on) {
+                  visualOn = on;
+                  prefs.edit().putBoolean("visual", on).apply();
+              }
+
+              private void startVisual() {
+                  visualizer.release();
+                  visualizer.setVisibility(View.GONE);
+                  if (!visualOn || service == null) return;
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 2);
+                  } else if (visualizer.attach(service.audioSession())) {
+                      visualizer.setVisibility(View.VISIBLE);
+                  } else {
+                      setVisual(false);
+                      toast("Visualizer tidak didukung di HP ini.");
+                  }
+              }
+
+              private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+
+              private static String time(int ms) {
+                  return String.format(Locale.ROOT, "%d:%02d", ms / 60000, ms / 1000 % 60);
+              }
+
+              @Override protected void onStart() {
+                  super.onStart();
+                  handler.post(tick);
+                  if (service != null) { refresh(); startVisual(); }
+              }
+
+              @Override protected void onStop() {
+                  handler.removeCallbacks(tick);
+                  visualizer.release();
+                  super.onStop();
+              }
+
+              @Override public void onBackPressed() {
+                  if (openPlaylist != null) { openPlaylist = null; showList(); }
+                  else moveTaskToBack(true);
+              }
+
+              @Override protected void onDestroy() {
+                  if (service != null) service.listener = null;
+                  unbindService(connection);
+                  super.onDestroy();
+              }
+          }
+          EOF
+          mkdir -p "app/src/main/java/com/fernando/musik"
+          cat > app/src/main/java/com/fernando/musik/MusicService.java <<'EOF'
+          package com.fernando.musik;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.BroadcastReceiver;
+          import android.content.ContentUris;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.graphics.drawable.Icon;
+          import android.media.AudioAttributes;
+          import android.media.AudioFocusRequest;
+          import android.media.AudioManager;
+          import android.media.MediaMetadata;
+          import android.media.MediaPlayer;
+          import android.media.audiofx.BassBoost;
+          import android.media.audiofx.Equalizer;
+          import android.media.audiofx.Virtualizer;
+          import android.media.session.MediaSession;
+          import android.media.session.PlaybackState;
+          import android.net.Uri;
+          import android.os.Binder;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.os.PowerManager;
+          import android.provider.MediaStore;
+          import android.util.Size;
+          import java.util.List;
+
+          public class MusicService extends Service {
+              public class LocalBinder extends Binder {
+                  MusicService get() { return MusicService.this; }
+              }
+
+              public final PlayQueue<Song> queue = new PlayQueue<>();
+              public Runnable listener;
+              public Bitmap art;
+              public float speed = 1f;
+              public long sleepAt;
+              public Equalizer equalizer;
+              public BassBoost bass;
+              public Virtualizer virtualizer;
+
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private MediaPlayer player;
+              private MediaSession session;
+              private AudioManager audio;
+              private AudioFocusRequest focus;
+              private SharedPreferences prefs;
+              private boolean prepared, wantPlay, resumeOnFocus;
+              private int errors;
+
+              private final Runnable sleep = () -> { sleepAt = 0; pause(); };
+
+              private final BroadcastReceiver noisy = new BroadcastReceiver() {
+                  @Override public void onReceive(Context c, Intent i) { pause(); }
+              };
+
+              @Override public void onCreate() {
+                  super.onCreate();
+                  prefs = getSharedPreferences("musik", MODE_PRIVATE);
+                  queue.repeat = prefs.getInt("repeat", PlayQueue.OFF);
+                  queue.setShuffle(prefs.getBoolean("shuffle", false));
+                  speed = prefs.getFloat("speed", 1f);
+
+                  AudioAttributes attrs = new AudioAttributes.Builder()
+                          .setUsage(AudioAttributes.USAGE_MEDIA)
+                          .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
+                  player = new MediaPlayer();
+                  player.setAudioAttributes(attrs);
+                  player.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
+                  player.setOnPreparedListener(p -> {
+                      prepared = true;
+                      errors = 0;
+                      if (wantPlay) start(); else update();
+                  });
+                  player.setOnCompletionListener(p -> {
+                      if (!prepared) return;
+                      if (queue.next(true)) load(true);
+                      else { wantPlay = false; player.seekTo(0); update(); }
+                  });
+                  player.setOnErrorListener((p, what, extra) -> {
+                      prepared = false;
+                      if (++errors < 5 && queue.next(false)) load(wantPlay);
+                      else { wantPlay = false; update(); }
+                      return true;
+                  });
+                  setupEffects();
+
+                  audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+                  focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                          .setAudioAttributes(attrs)
+                          .setOnAudioFocusChangeListener(change -> {
+                              if (change == AudioManager.AUDIOFOCUS_LOSS) pause();
+                              else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                                  boolean was = wantPlay;
+                                  pause();
+                                  resumeOnFocus = was;
+                              } else if (change == AudioManager.AUDIOFOCUS_GAIN && resumeOnFocus) play();
+                          }, handler).build();
+
+                  session = new MediaSession(this, "musik");
+                  session.setCallback(new MediaSession.Callback() {
+                      @Override public void onPlay() { play(); }
+                      @Override public void onPause() { pause(); }
+                      @Override public void onSkipToNext() { next(); }
+                      @Override public void onSkipToPrevious() { previous(); }
+                      @Override public void onSeekTo(long ms) { seek((int) ms); }
+                  });
+                  session.setActive(true);
+
+                  NotificationChannel channel = new NotificationChannel("play", "Pemutar", NotificationManager.IMPORTANCE_LOW);
+                  getSystemService(NotificationManager.class).createNotificationChannel(channel);
+                  registerReceiver(noisy, new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY));
+              }
+
+              private void setupEffects() {
+                  int id = player.getAudioSessionId();
+                  try {
+                      equalizer = new Equalizer(0, id);
+                      for (short i = 0; i < equalizer.getNumberOfBands(); i++) {
+                          int level = prefs.getInt("eq" + i, 0);
+                          equalizer.setBandLevel(i, (short) level);
+                      }
+                      equalizer.setEnabled(true);
+                  } catch (RuntimeException e) { equalizer = null; }
+                  try {
+                      bass = new BassBoost(0, id);
+                      bass.setStrength((short) prefs.getInt("bass", 0));
+                      bass.setEnabled(true);
+                  } catch (RuntimeException e) { bass = null; }
+                  try {
+                      virtualizer = new Virtualizer(0, id);
+                      virtualizer.setStrength((short) prefs.getInt("virt", 0));
+                      virtualizer.setEnabled(true);
+                  } catch (RuntimeException e) { virtualizer = null; }
+              }
+
+              public void playList(List<Song> list, int index) {
+                  errors = 0;
+                  queue.set(list, index);
+                  load(true);
+              }
+
+              private void load(boolean autoPlay) {
+                  Song s = queue.current();
+                  if (s == null) return;
+                  wantPlay = autoPlay;
+                  prepared = false;
+                  art = loadArt(s);
+                  try {
+                      player.reset();
+                      player.setDataSource(this, ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, s.id));
+                      player.prepareAsync();
+                  } catch (Exception e) {
+                      wantPlay = false;
+                  }
+                  update();
+              }
+
+              private Bitmap loadArt(Song s) {
+                  try {
+                      if (android.os.Build.VERSION.SDK_INT >= 29) {
+                          Uri u = ContentUris.withAppendedId(MediaStore.Audio.Albums.EXTERNAL_CONTENT_URI, s.albumId);
+                          return getContentResolver().loadThumbnail(u, new Size(512, 512), null);
+                      }
+                  } catch (Exception e) {
+                      return null;
+                  }
+                  return null;
+              }
+
+              private void start() {
+                  if (audio.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                      wantPlay = false;
+                  } else {
+                      player.start();
+                      applySpeed();
+                  }
+                  update();
+              }
+
+              public void play() {
+                  if (queue.current() == null) return;
+                  wantPlay = true;
+                  resumeOnFocus = false;
+                  if (prepared) start(); else load(true);
+              }
+
+              public void pause() {
+                  wantPlay = false;
+                  resumeOnFocus = false;
+                  if (prepared && player.isPlaying()) player.pause();
+                  update();
+              }
+
+              public void toggle() { if (wantPlay) pause(); else play(); }
+
+              public void next() { if (queue.next(false)) load(true); }
+
+              public void previous() {
+                  if (prepared && player.getCurrentPosition() > 3000) seek(0);
+                  else { queue.previous(); load(true); }
+              }
+
+              public boolean isPlaying() { return wantPlay; }
+
+              public int position() { return prepared ? player.getCurrentPosition() : 0; }
+
+              public int duration() { return prepared ? player.getDuration() : 0; }
+
+              public int audioSession() { return player.getAudioSessionId(); }
+
+              public void seek(int ms) {
+                  if (prepared) { player.seekTo(ms); update(); }
+              }
+
+              public void setSpeed(float value) {
+                  speed = value;
+                  prefs.edit().putFloat("speed", value).apply();
+                  if (prepared && player.isPlaying()) applySpeed();
+                  update();
+              }
+
+              private void applySpeed() {
+                  try {
+                      player.setPlaybackParams(player.getPlaybackParams().setSpeed(speed));
+                  } catch (RuntimeException e) {
+                      speed = 1f;
+                  }
+              }
+
+              public void cycleRepeat() {
+                  queue.repeat = (queue.repeat + 1) % 3;
+                  prefs.edit().putInt("repeat", queue.repeat).apply();
+                  update();
+              }
+
+              public void toggleShuffle() {
+                  queue.setShuffle(!queue.isShuffle());
+                  prefs.edit().putBoolean("shuffle", queue.isShuffle()).apply();
+                  update();
+              }
+
+              public void setSleep(int minutes) {
+                  handler.removeCallbacks(sleep);
+                  sleepAt = 0;
+                  if (minutes > 0) {
+                      sleepAt = System.currentTimeMillis() + minutes * 60000L;
+                      handler.postDelayed(sleep, minutes * 60000L);
+                  }
+              }
+
+              private PendingIntent action(String name) {
+                  Intent i = new Intent(this, MusicService.class).setAction(name);
+                  return PendingIntent.getService(this, name.hashCode(), i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+              }
+
+              private Notification.Action button(int icon, String label, String name) {
+                  return new Notification.Action.Builder(Icon.createWithResource(this, icon), label, action(name)).build();
+              }
+
+              private void update() {
+                  Song s = queue.current();
+                  if (s != null) {
+                      session.setMetadata(new MediaMetadata.Builder()
+                              .putString(MediaMetadata.METADATA_KEY_TITLE, s.title)
+                              .putString(MediaMetadata.METADATA_KEY_ARTIST, s.artist)
+                              .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art)
+                              .putLong(MediaMetadata.METADATA_KEY_DURATION, duration()).build());
+                      session.setPlaybackState(new PlaybackState.Builder()
+                              .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE
+                                      | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_SEEK_TO)
+                              .setState(wantPlay ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED, position(), wantPlay ? speed : 0f)
+                              .build());
+                      PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+                      Notification n = new Notification.Builder(this, "play")
+                              .setSmallIcon(android.R.drawable.ic_media_play)
+                              .setContentTitle(s.title)
+                              .setContentText(s.artist)
+                              .setLargeIcon(art)
+                              .setContentIntent(open)
+                              .setVisibility(Notification.VISIBILITY_PUBLIC)
+                              .setOnlyAlertOnce(true)
+                              .addAction(button(android.R.drawable.ic_media_previous, "Sebelumnya", "prev"))
+                              .addAction(button(wantPlay ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play, "Putar", "toggle"))
+                              .addAction(button(android.R.drawable.ic_media_next, "Berikutnya", "next"))
+                              .addAction(button(android.R.drawable.ic_menu_close_clear_cancel, "Tutup", "close"))
+                              .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken()).setShowActionsInCompactView(0, 1, 2))
+                              .build();
+                      try {
+                          if (wantPlay) startService(new Intent(this, MusicService.class));
+                          startForeground(1, n);
+                      } catch (RuntimeException e) {
+                          getSystemService(NotificationManager.class).notify(1, n);
+                      }
+                  }
+                  if (listener != null) listener.run();
+              }
+
+              @Override public int onStartCommand(Intent intent, int flags, int startId) {
+                  String a = intent == null ? null : intent.getAction();
+                  if ("toggle".equals(a)) toggle();
+                  else if ("next".equals(a)) next();
+                  else if ("prev".equals(a)) previous();
+                  else if ("close".equals(a)) {
+                      pause();
+                      stopForeground(STOP_FOREGROUND_REMOVE);
+                      stopSelf();
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              @Override public IBinder onBind(Intent intent) { return new LocalBinder(); }
+
+              @Override public void onDestroy() {
+                  handler.removeCallbacks(sleep);
+                  unregisterReceiver(noisy);
+                  audio.abandonAudioFocusRequest(focus);
+                  if (equalizer != null) equalizer.release();
+                  if (bass != null) bass.release();
+                  if (virtualizer != null) virtualizer.release();
+                  player.release();
+                  session.release();
+                  super.onDestroy();
+              }
+          }
+          EOF
+          mkdir -p "app/src/main/java/com/fernando/musik"
+          cat > app/src/main/java/com/fernando/musik/PlayQueue.java <<'EOF'
+          package com.fernando.musik;
+
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.List;
+
+          /** Urutan putar: acak dan ulang. */
+          public class PlayQueue<T> {
+              public static final int OFF = 0, ALL = 1, ONE = 2;
+              private final List<T> items = new ArrayList<>();
+              private final List<Integer> order = new ArrayList<>();
+              private int pos = -1;
+              private boolean shuffle;
+              public int repeat = OFF;
+
+              public void set(List<T> list, int start) {
+                  items.clear();
+                  items.addAll(list);
+                  rebuild(start);
+              }
+
+              private void rebuild(int current) {
+                  order.clear();
+                  for (int i = 0; i < items.size(); i++) order.add(i);
+                  if (items.isEmpty()) { pos = -1; return; }
+                  if (shuffle) {
+                      Collections.shuffle(order);
+                      Collections.swap(order, 0, order.indexOf(current));
+                      pos = 0;
+                  } else pos = current;
+              }
+
+              public void setShuffle(boolean on) {
+                  shuffle = on;
+                  if (pos >= 0) rebuild(order.get(pos));
+              }
+
+              public boolean isShuffle() { return shuffle; }
+
+              public T current() { return pos < 0 ? null : items.get(order.get(pos)); }
+
+              /** auto = lagu habis sendiri. Mengembalikan false kalau pemutaran harus berhenti. */
+              public boolean next(boolean auto) {
+                  if (pos < 0) return false;
+                  if (auto && repeat == ONE) return true;
+                  if (pos + 1 < order.size()) { pos++; return true; }
+                  if (auto && repeat == OFF) return false;
+                  pos = 0;
+                  return true;
+              }
+
+              public void previous() {
+                  if (pos >= 0) pos = (pos - 1 + order.size()) % order.size();
+              }
+          }
+          EOF
+          mkdir -p "app/src/main/java/com/fernando/musik"
+          cat > app/src/main/java/com/fernando/musik/Song.java <<'EOF'
+          package com.fernando.musik;
+
+          public class Song {
+              public final long id, albumId;
+              public final String title, artist;
+
+              public Song(long id, long albumId, String title, String artist) {
+                  this.id = id;
+                  this.albumId = albumId;
+                  this.title = title;
+                  this.artist = artist;
+              }
+          }
+          EOF
+          mkdir -p "app/src/main/java/com/fernando/musik"
+          cat > app/src/main/java/com/fernando/musik/VisualizerView.java <<'EOF'
+          package com.fernando.musik;
+
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.media.audiofx.Visualizer;
+          import android.view.View;
+
+          /** Batang spektrum yang bergerak mengikuti musik. */
+          public class VisualizerView extends View {
+              private static final int BARS = 32;
+              private final float[] levels = new float[BARS];
+              private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private Visualizer visualizer;
+
+              public VisualizerView(Context c) {
+                  super(c);
+                  paint.setColor(0xFF7C4DFF);
+              }
+
+              public boolean attach(int audioSession) {
+                  release();
+                  try {
+                      visualizer = new Visualizer(audioSession);
+                      visualizer.setCaptureSize(Visualizer.getCaptureSizeRange()[0]);
+                      visualizer.setDataCaptureListener(new Visualizer.OnDataCaptureListener() {
+                          @Override public void onWaveFormDataCapture(Visualizer v, byte[] w, int rate) { }
+                          @Override public void onFftDataCapture(Visualizer v, byte[] fft, int rate) {
+                              for (int i = 0; i < BARS && 2 * i + 3 < fft.length; i++) {
+                                  float m = (float) Math.hypot(fft[2 * i + 2], fft[2 * i + 3]);
+                                  float level = Math.min(1f, (float) Math.log10(1 + m) / 2f);
+                                  levels[i] = Math.max(level, levels[i] * 0.8f);
+                              }
+                              invalidate();
+                          }
+                      }, Visualizer.getMaxCaptureRate() / 2, false, true);
+                      visualizer.setEnabled(true);
+                      return true;
+                  } catch (RuntimeException e) {
+                      release();
+                      return false;
+                  }
+              }
+
+              public void release() {
+                  if (visualizer != null) {
+                      visualizer.release();
+                      visualizer = null;
+                  }
+              }
+
+              @Override protected void onDraw(Canvas c) {
+                  float w = (float) getWidth() / BARS;
+                  for (int i = 0; i < BARS; i++) {
+                      float h = Math.max(4, levels[i] * getHeight());
+                      c.drawRoundRect(i * w + 2, getHeight() - h, (i + 1) * w - 2, getHeight(), 6, 6, paint);
+                  }
+              }
+          }
+          EOF
+          mkdir -p "app/src/main/res/drawable"
+          cat > app/src/main/res/drawable/ikon.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#7C4DFF" android:pathData="M24,2a22,22 0,1 0,0.1 0z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M22,12h12v6h-8v13a6,6 0,1 1,-4 -5.7z"/>
+          </vector>
+          EOF
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Musik"
+          include ":app"
+          EOF
+          base64 -d > app/kunci.p12 <<'EOF'
+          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
+          EOF
+      - name: Build
+        run: gradle assembleDebug
+      - name: Terbitkan APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Musik.apk
+          gh release create "v${{ github.run_number }}" Musik.apk --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "Musik v${{ github.run_number }}" --notes "Download Musik.apk"
